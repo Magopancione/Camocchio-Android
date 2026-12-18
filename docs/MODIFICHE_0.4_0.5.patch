@@ -1,0 +1,498 @@
+--- Camocchio_0.4/BUILD_MAC.command
++++ Camocchio_0.5/BUILD_MAC.command
+@@ -13,7 +13,7 @@
+  fi
+ fi
+ if ! java -version 2>&1 | grep -q 'version "17\.'; then echo 'Serve Java 17: imposta JAVA_HOME e riprova.'; exit 1; fi
+-for PREVIOUS in "${1:-$ROOT/../Camocchio_Android_0.3}" "$ROOT/../V380_Android_0.2" "$ROOT/../V380_Android_0.1" "$ROOT/../V380_Android_0.1_WORKING_BASELINE" "$HOME/Downloads/V380_Android_0.2" "$HOME/Downloads/V380_Android_0.1"; do
++for PREVIOUS in "${1:-$ROOT/../Camocchio_Android_0.4}" "$ROOT/../Camocchio_Android_0.3" "$ROOT/../V380_Android_0.2" "$ROOT/../V380_Android_0.1" "$ROOT/../V380_Android_0.1_WORKING_BASELINE" "$HOME/Downloads/V380_Android_0.2" "$HOME/Downloads/V380_Android_0.1"; do
+  if [ -d "$PREVIOUS" ] && [ "$PREVIOUS" != "$ROOT" ]; then
+   if [ ! -f local.properties ] && [ -f "$PREVIOUS/local.properties" ]; then cp "$PREVIOUS/local.properties" local.properties; fi
+   if [ ! -f gradle/wrapper/gradle-wrapper.jar ] && [ -f "$PREVIOUS/gradlew" ] && [ -d "$PREVIOUS/gradle/wrapper" ]; then
+--- Camocchio_0.4/app/build.gradle.kts
++++ Camocchio_0.5/app/build.gradle.kts
+@@ -2,7 +2,7 @@
+ android {
+  namespace = "it.daniele.v380android"
+  compileSdk = 35
+- defaultConfig { applicationId = "it.daniele.v380android"; minSdk = 26; targetSdk = 35; versionCode = 4; versionName = "0.4" }
++ defaultConfig { applicationId = "it.daniele.v380android"; minSdk = 26; targetSdk = 35; versionCode = 5; versionName = "0.5" }
+  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+  kotlinOptions { jvmTarget = "17" }
+  buildFeatures { compose = true }
+--- Camocchio_0.4/app/src/main/java/it/daniele/v380android/BatchPlan.java
++++ Camocchio_0.5/app/src/main/java/it/daniele/v380android/BatchPlan.java
+@@ -0,0 +1,15 @@
++package it.daniele.v380android;
++import java.util.LinkedHashSet;
++/** Bounded stable deduplication: only one task per recording per user batch. */
++public final class BatchPlan {
++ public static String[] unique(String[] names,int max){
++  if(names==null||max<1||max>100)throw new IllegalArgumentException("Coda non valida");
++  LinkedHashSet<String> unique=new LinkedHashSet<>();
++  for(String name:names){
++   if(name==null||!name.matches("V380_[0-9_-]+"))throw new IllegalArgumentException("Nome registrazione non valido");
++   unique.add(name);if(unique.size()>max)throw new IllegalArgumentException("Massimo "+max+" video per coda");
++  }
++  return unique.toArray(new String[0]);
++ }
++ private BatchPlan(){}
++}
+--- Camocchio_0.4/app/src/main/java/it/daniele/v380android/MainActivity.kt
++++ Camocchio_0.5/app/src/main/java/it/daniele/v380android/MainActivity.kt
+@@ -9,6 +9,8 @@
+ import androidx.compose.foundation.lazy.grid.GridCells
+ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+ import androidx.compose.foundation.lazy.grid.items
++import androidx.compose.foundation.lazy.grid.rememberLazyGridState
++import android.util.LruCache
+ import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.lifecycle.Lifecycle
+@@ -58,7 +60,11 @@
+  var loading by mutableStateOf(false)
+  var downloading by mutableStateOf(false)
+  var revision by mutableStateOf(0)
++ var queueStatus by mutableStateOf("")
++ var queueReport by mutableStateOf<List<String>>(emptyList())
++ private var stopQueue=false
+  private var cancelToken:CameraDownload.Cancel?=null
++ private data class Work(val label:String,val run:suspend(CameraDownload.Cancel)->String)
+  fun load(c:CameraConfig,day:String){
+   if(loading||downloading)return
+   loading=true
+@@ -76,19 +82,34 @@
+   if(temp.exists()&&!temp.delete())throw IllegalStateException("File temporaneo non disponibile")
+   try{AnnexBMp4.mux(raw,temp,raw.extension=="h265",fps,token);token.run();check(temp.renameTo(target)){"Impossibile completare MP4"};raw.delete();return target}finally{temp.delete()}
+  }
+- private fun operation(task:suspend(CameraDownload.Cancel)->String){
+-  if(loading||downloading)return
+-  downloading=true;val token=CameraDownload.Cancel();cancelToken=token
++ private fun operation(task:suspend(CameraDownload.Cancel)->String){runWorks(listOf(Work("Operazione",task)))}
++ private fun runWorks(works:List<Work>){
++  if(loading||downloading||works.isEmpty())return
++  downloading=true;stopQueue=false;queueReport=emptyList()
+   viewModelScope.launch{
+-   try{status="Operazione in corso…";status=withContext(Dispatchers.IO){task(token)}}
+-   catch(e:CancellationException){token.cancel();throw e}
+-   catch(e:Exception){status=if(token.isCancelled)"Operazione annullata; file completi conservati" else "Errore: ${e.message}. I file completi restano in Gallery."}
+-   finally{downloading=false;cancelToken=null;revision++}
++   var completed=0;var failed=0
++   try{
++    for((i,work) in works.withIndex()){
++     if(stopQueue)break
++     val token=CameraDownload.Cancel();cancelToken=token
++     queueStatus=if(works.size>1)"Coda ${i+1}/${works.size} · ${work.label}" else ""
++     try{
++      status="Operazione in corso…"
++      status=withContext(Dispatchers.IO){work.run(token)}
++      completed++;queueReport=queueReport+"OK · ${work.label}"
++     }catch(e:CancellationException){token.cancel();throw e}
++     catch(e:Exception){
++      if(token.isCancelled){stopQueue=true;status="Operazione annullata; file completi conservati"}
++      else{failed++;status="Errore: ${e.message}. File completi conservati.";queueReport=queueReport+"ERRORE · ${work.label} · ${e.javaClass.simpleName}"}
++     }finally{cancelToken=null;revision++}
++    }
++    if(works.size>1)status=if(stopQueue)"Coda interrotta · $completed completati, $failed errori" else "Coda terminata · $completed completati, $failed errori"
++   }finally{downloading=false;cancelToken=null;queueStatus="";revision++}
+   }
+  }
+  private suspend fun makePreview(ctx:Context,name:String,file:File,o:PreviewOptions,token:CameraDownload.Cancel){
+   withContext(Dispatchers.Main){status="Estrazione fotogrammi…"}
+-  PreviewStore.generate(ctx,name,file,o,token){i,n ->viewModelScope.launch{status="Anteprima: $i/$n fotogrammi"}}
++  PreviewStore.generate(ctx,name,file,o,token){i,n ->viewModelScope.launch{status="Anteprima: $i/$n fotogrammi";if(i==1)revision++}}
+  }
+  private fun resolve(c:CameraConfig,ticket:Long,g:Segment):Segment{
+   val f=SimpleDateFormat("yyyy-MM-dd",Locale.US)
+@@ -101,7 +122,9 @@
+   throw IllegalStateException("Registrazione non piu presente sulla microSD")
+  }
+  fun transfer(ctx:Context,c:CameraConfig,g:Segment,fps:Int,o:PreviewOptions,previewOnly:Boolean=false,autoPreview:Boolean=true){
+-  operation{token ->
++  operation{token ->transferNow(ctx,c,g,fps,o,previewOnly,autoPreview,token)}
++ }
++ private suspend fun transferNow(ctx:Context,c:CameraConfig,g:Segment,fps:Int,o:PreviewOptions,previewOnly:Boolean,autoPreview:Boolean,token:CameraDownload.Cancel):String{
+    val name=PreviewStore.stem(g)
+    val record=PreviewStore.source(ctx,name)
+    require(record==null||record.deviceId==c.deviceId){"Il file appartiene a un altro Device ID"}
+@@ -124,21 +147,44 @@
+     // Never delete a video that existed before a preview-only request.
+     if(previewOnly&&!wasLocal){token.run();check(file.delete()){"Anteprima pronta, ma video temporaneo non eliminabile"}}
+    }
+-   if(previewOnly)"Anteprima pronta"+(if(wasLocal)" · video locale conservato" else " · solo anteprima conservata") else "MP4 pronto"+(if(autoPreview)" con anteprima" else "")
+-  }
+- }
+- fun createPreview(ctx:Context,name:String,fps:Int,o:PreviewOptions,c:CameraConfig?=null,g:Segment?=null){operation{token ->
++   return if(previewOnly)"Anteprima pronta"+(if(wasLocal)" · video locale conservato" else " · solo anteprima conservata") else "MP4 pronto"+(if(autoPreview)" con anteprima" else "")
++ }
++ fun createPreview(ctx:Context,name:String,fps:Int,o:PreviewOptions,c:CameraConfig?=null,g:Segment?=null){
++  operation{token ->createPreviewNow(ctx,name,fps,o,c,g,token)}
++ }
++ private suspend fun createPreviewNow(ctx:Context,name:String,fps:Int,o:PreviewOptions,c:CameraConfig?,g:Segment?,token:CameraDownload.Cancel):String{
+   if(PreviewStore.source(ctx,name)==null&&c!=null&&g!=null)PreviewStore.saveSource(ctx,g,c)
+   val raw=PreviewStore.video(ctx,name)?:throw IllegalStateException("Video assente: usa Scarica o Crea solo anteprima dalla microSD")
+   val file=if(raw.extension=="mp4")raw else mp4(raw,fps,token)
+-  makePreview(ctx,name,file,o,token);"Anteprima pronta · video conservato"
+- }}
++  makePreview(ctx,name,file,o,token);return "Anteprima pronta · video conservato"
++ }
++ fun batch(ctx:Context,c:CameraConfig,names:List<String>,fps:Int,o:PreviewOptions,previewsOnly:Boolean,autoPreview:Boolean){
++  if(loading||downloading)return
++  val unique=BatchPlan.unique(names.toTypedArray(),20).toList()
++  val snapshot=segments.toList()
++  val works=unique.map{name ->Work(name.removePrefix("V380_")) {token ->
++   val source=PreviewStore.source(ctx,name)
++   require(source==null||source.deviceId==c.deviceId){"Il file appartiene a un altro Device ID"}
++   val segment=source?.segment?:snapshot.firstOrNull{PreviewStore.stem(it)==name}
++   val existing=PreviewStore.video(ctx,name)
++   if(previewsOnly&&existing!=null)createPreviewNow(ctx,name,fps,o,c,segment,token)
++   else if(!previewsOnly&&existing!=null&&(!autoPreview||PreviewStore.preview(ctx,name)?.frames?.size?.let{it>1}==true)){
++    if(existing.extension!="mp4")mp4(existing,fps,token)
++    "Gia presente · nessun download duplicato"
++   }else if(!previewsOnly&&existing!=null){createPreviewNow(ctx,name,fps,o,c,segment,token)}
++   else{
++    requireNotNull(segment){"Metadati SD assenti: apri il giorno corrispondente nella microSD"}
++    transferNow(ctx,c,segment,fps,o,previewsOnly,autoPreview,token)
++   }
++  }}
++  runWorks(works)
++ }
+  fun convert(raw:File,fps:Int){operation{token ->mp4(raw,fps,token);"MP4 pronto"}}
+  fun delete(ctx:Context,name:String,preview:Boolean){operation{token ->
+   token.run();if(preview)PreviewStore.deletePreview(ctx,name) else PreviewStore.deleteVideo(ctx,name)
+   if(preview)"Anteprima eliminata · video invariato" else "Video eliminato · anteprima invariata"
+  }}
+- fun cancel(){cancelToken?.cancel();status="Annullamento…"}
++ fun cancel(){stopQueue=true;cancelToken?.cancel();status="Annullamento e svuotamento coda…"}
+  override fun onCleared(){cancelToken?.cancel();super.onCleared()}
+ }
+ private fun openFile(ctx:Context,file:File,share:Boolean):String?=try{
+@@ -152,7 +198,17 @@
+ }catch(e:Exception){"Apertura/esportazione non riuscita: ${e.message}"}
+ 
+ 
+-/** Only the opened panel animates. Gallery cards load a single small JPEG. */
++/** Bounded shared decoded-image cache. Evicted bitmaps are not recycled while Compose may hold them. */
++private object PreviewCache {
++ private val cache=object:LruCache<String,Bitmap>(16*1024*1024){override fun sizeOf(key:String,value:Bitmap)=value.allocationByteCount}
++ fun load(path:String,revision:Int):Bitmap?{
++  val file=File(path);val key="$path:${file.lastModified()}:${file.length()}:$revision"
++  cache.get(key)?.let{return it}
++  val image=BitmapFactory.decodeFile(path)?:return null
++  cache.put(key,image);return image
++ }
++}
++/** Gallery animation is enabled only for actually visible cards and pauses behind a panel. */
+ @Composable private fun PreviewImage(data:PreviewData?,animate:Boolean,revision:Int,modifier:Modifier=Modifier){
+  val lifecycle=LocalLifecycleOwner.current.lifecycle
+  var index by remember(data,revision){mutableStateOf(0)}
+@@ -163,7 +219,7 @@
+   }
+  }
+  val path=data?.frames?.getOrNull(index)?.absolutePath
+- val bitmap by produceState<Bitmap?>(null,path,revision){value=if(path==null)null else withContext(Dispatchers.IO){BitmapFactory.decodeFile(path)}}
++ val bitmap by produceState<Bitmap?>(null,path,revision){value=if(path==null)null else withContext(Dispatchers.IO){PreviewCache.load(path,revision)}}
+  Box(modifier.background(Color.Black.copy(alpha=.35f)),contentAlignment=Alignment.Center){
+   val image=bitmap
+   if(image!=null)Image(image.asImageBitmap(),contentDescription="Anteprima registrazione",contentScale=ContentScale.Fit,modifier=Modifier.fillMaxSize())
+@@ -180,10 +236,17 @@
+  var pass by remember{mutableStateOf(prefs.getString("password","")!!)}
+  var correction by remember{mutableStateOf(prefs.getBoolean("timeCorrection",false))}
+  var fps by remember{mutableStateOf(prefs.getInt("mp4Fps",20).toString())}
+- var frameCount by remember{mutableStateOf(prefs.getInt("previewFrames",50).toString())}
+- var loopSeconds by remember{mutableStateOf(prefs.getString("previewLoop","10")!!)}
++ var frameCount by remember{mutableStateOf(prefs.getInt("previewFrames",20).toString())}
++ var loopSeconds by remember{mutableStateOf(prefs.getString("previewLoop","5")!!)}
+  var fromSeconds by remember{mutableStateOf(prefs.getString("previewFrom","10")!!)}
+  var toSeconds by remember{mutableStateOf(prefs.getString("previewTo","60")!!)}
++ var fastPreview by remember{mutableStateOf(prefs.getBoolean("previewFast",true))}
++ var galleryAnimation by remember{mutableStateOf(prefs.getBoolean("galleryAnimation",true))}
++ var selectMode by remember{mutableStateOf(false)}
++ var picked by remember{mutableStateOf<Set<String>>(emptySet())}
++ var showQueueReport by remember{mutableStateOf(false)}
++ val gridState=rememberLazyGridState()
++ val visibleKeys by remember{derivedStateOf{gridState.layoutInfo.visibleItemsInfo.mapNotNull{it.key as? String}.toSet()}}
+  var autoPreview by remember{mutableStateOf(prefs.getBoolean("autoPreview",true))}
+  var day by remember{mutableStateOf(SimpleDateFormat("yyyy-MM-dd",Locale.US).format(Date()))}
+  var settings by remember{mutableStateOf(pass.isBlank())}
+@@ -200,11 +263,19 @@
+  val currentPage=page.coerceIn(0,pages-1)
+  fun cfg()=CameraConfig(host.trim(),port.toIntOrNull()?:8800,did.toLongOrNull()?:0,user,pass)
+  fun number(s:String)=s.replace(',','.').toDoubleOrNull()
+- fun options()=PreviewOptions(frameCount.toIntOrNull()?:50,number(loopSeconds)?:10.0,number(fromSeconds)?:10.0,number(toSeconds)?:60.0)
+- fun shift(n:Int){if(busy)return;val f=SimpleDateFormat("yyyy-MM-dd",Locale.US);val c=Calendar.getInstance().apply{time=f.parse(day)?:Date();add(Calendar.DAY_OF_MONTH,n)};day=f.format(c.time);if(pass.isNotBlank())vm.load(cfg(),day)}
++ fun options()=PreviewOptions(frameCount.toIntOrNull()?:50,number(loopSeconds)?:10.0,number(fromSeconds)?:10.0,number(toSeconds)?:60.0,fastPreview)
++ fun togglePick(name:String){
++  picked=if(name in picked)picked-name else if(picked.size<20)picked+name else{vm.status="Massimo 20 registrazioni per coda";picked}
++ }
++ fun startBatch(previewsOnly:Boolean){
++  if(picked.isEmpty()||busy)return
++  vm.batch(app,cfg(),picked.toList(),fps.toIntOrNull()?:20,options(),previewsOnly,autoPreview)
++  picked=emptySet();selectMode=false
++ }
++ fun shift(n:Int){if(busy)return;picked=emptySet();val f=SimpleDateFormat("yyyy-MM-dd",Locale.US);val c=Calendar.getInstance().apply{time=f.parse(day)?:Date();add(Calendar.DAY_OF_MONTH,n)};day=f.format(c.time);if(pass.isNotBlank())vm.load(cfg(),day)}
+  fun chooseDay(){
+   val f=SimpleDateFormat("yyyy-MM-dd",Locale.US);val c=Calendar.getInstance().apply{time=f.parse(day)?:Date()}
+-  DatePickerDialog(ctx,{_,y,m,d -> day=String.format(Locale.US,"%04d-%02d-%02d",y,m+1,d);if(pass.isNotBlank())vm.load(cfg(),day)},c.get(Calendar.YEAR),c.get(Calendar.MONTH),c.get(Calendar.DAY_OF_MONTH)).show()
++  DatePickerDialog(ctx,{_,y,m,d -> picked=emptySet();day=String.format(Locale.US,"%04d-%02d-%02d",y,m+1,d);if(pass.isNotBlank())vm.load(cfg(),day)},c.get(Calendar.YEAR),c.get(Calendar.MONTH),c.get(Calendar.DAY_OF_MONTH)).show()
+  }
+  LaunchedEffect(Unit){if(pass.isNotBlank())vm.load(cfg(),day)}
+  DisposableEffect(vm.downloading){if(vm.downloading)ctx.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else ctx.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);onDispose{ctx.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)}}
+@@ -215,24 +286,40 @@
+     Spacer(Modifier.width(10.dp));Box(Modifier.size(10.dp).background(if(vm.connected)Green else Color.Gray,RoundedCornerShape(50)))
+     Spacer(Modifier.weight(1f));TextButton(onClick={settingsError="";settings=true},enabled=!busy){Text("Impostazioni")}
+    }
+-   Row{TextButton(onClick={phone=false}){Text(if(!phone)"● microSD" else "microSD")};TextButton(onClick={phone=true}){Text(if(phone)"● Gallery" else "Gallery")}}
++   Row{TextButton(onClick={phone=false;picked=emptySet();selectMode=false}){Text(if(!phone)"● microSD" else "microSD")};TextButton(onClick={phone=true;picked=emptySet();selectMode=false}){Text(if(phone)"● Gallery" else "Gallery")}}
+    Card(colors=CardDefaults.cardColors(containerColor=Color.White.copy(alpha=.08f))){Column(Modifier.fillMaxWidth().padding(12.dp)){
+     if(!phone){
+      Row(verticalAlignment=Alignment.CenterVertically){TextButton(onClick={shift(-1)},enabled=!busy){Text("‹")};TextButton(onClick={chooseDay()},enabled=!busy,modifier=Modifier.weight(1f)){Text(day)};TextButton(onClick={shift(1)},enabled=!busy){Text("›")}}
+      Button(onClick={vm.load(cfg(),day)},enabled=!busy,modifier=Modifier.fillMaxWidth()){Text("Aggiorna microSD")}
+     }else Row(verticalAlignment=Alignment.CenterVertically){Text("${gallery.size} elementi locali",color=Cyan,modifier=Modifier.weight(1f));TextButton(onClick={vm.revision++}){Text("Aggiorna")}}
+     Text(vm.status,color=Color.White.copy(alpha=.85f))
++    if(vm.queueStatus.isNotEmpty())Text(vm.queueStatus,color=Cyan,style=MaterialTheme.typography.bodySmall)
++    if(vm.queueReport.isNotEmpty()&&!busy)TextButton(onClick={showQueueReport=true}){Text("Esito ultima coda / operazione")}
+     if(busy)LinearProgressIndicator(Modifier.fillMaxWidth().padding(top=8.dp))
+-    if(vm.downloading)TextButton(onClick={vm.cancel()}){Text("Annulla")}
++    if(vm.downloading)TextButton(onClick={vm.cancel()}){Text("Annulla operazione e coda")}
+     Text("MP4 e anteprime · senza audio · tieni l’app aperta",style=MaterialTheme.typography.bodySmall)
+    }}
++   Row(verticalAlignment=Alignment.CenterVertically){
++    TextButton(onClick={selectMode=!selectMode;picked=emptySet()},enabled=!busy){Text(if(selectMode)"Esci selezione" else "Seleziona")}
++    if(selectMode){
++     Text("${picked.size}/20",modifier=Modifier.weight(1f))
++     TextButton(onClick={picked=if(phone)gallery.take(20).map{it.name}.toSet() else vm.segments.take(20).map{PreviewStore.stem(it)}.toSet()},enabled=!busy){Text("Primi 20")}
++    }
++   }
++   if(selectMode){
++    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
++     Button(onClick={startBatch(false)},enabled=!busy&&picked.isNotEmpty(),modifier=Modifier.weight(1f)){Text("Scarica selezionati")}
++     OutlinedButton(onClick={startBatch(true)},enabled=!busy&&picked.isNotEmpty(),modifier=Modifier.weight(1f)){Text("Anteprime selezionate")}
++    }
++   }
+    Spacer(Modifier.height(10.dp))
+    if(phone){
+-    LazyVerticalGrid(columns=GridCells.Adaptive(150.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.weight(1f)){
++    LazyVerticalGrid(state=gridState,columns=GridCells.Adaptive(150.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.weight(1f)){
+      items(gallery.drop(currentPage*12).take(12),key={it.name}){entry ->
+-      Card(onClick={selected=entry.name},colors=CardDefaults.cardColors(containerColor=Color.White.copy(alpha=.09f))){Column{
+-       PreviewImage(entry.preview,false,vm.revision,Modifier.fillMaxWidth().aspectRatio(16f/9f))
++      Card(onClick={if(selectMode)togglePick(entry.name) else selected=entry.name},colors=CardDefaults.cardColors(containerColor=Color.White.copy(alpha=.09f))){Column{
++       PreviewImage(entry.preview,galleryAnimation&&entry.name in visibleKeys&&selected==null&&!busy&&!selectMode,vm.revision,Modifier.fillMaxWidth().aspectRatio(16f/9f))
+        Column(Modifier.padding(10.dp)){
++        if(selectMode)Checkbox(checked=entry.name in picked,onCheckedChange={togglePick(entry.name)},enabled=!busy)
+         Text(entry.name.removePrefix("V380_"),color=Color.White,style=MaterialTheme.typography.bodySmall)
+         Text(if(entry.video!=null)"Scaricato" else "Solo anteprima",color=if(entry.video!=null)Green else Cyan)
+         Text(if(entry.preview!=null)"${entry.preview.frames.size} fotogrammi · tocca" else "Anteprima assente",style=MaterialTheme.typography.bodySmall)
+@@ -252,7 +339,7 @@
+       val file=remember(name,vm.revision){PreviewStore.video(app,name)}
+       val preview=remember(name,vm.revision){PreviewStore.preview(app,name)}
+       val f=remember{SimpleDateFormat("HH:mm:ss",Locale.getDefault())};val delta=if(correction)3600L else 0L
+-      Card(onClick={selected=name},colors=CardDefaults.cardColors(containerColor=Color.White.copy(alpha=.09f)),shape=RoundedCornerShape(16.dp)){
++      Card(onClick={if(selectMode)togglePick(name) else selected=name},colors=CardDefaults.cardColors(containerColor=Color.White.copy(alpha=.09f)),shape=RoundedCornerShape(16.dp)){
+        Row(Modifier.fillMaxWidth().padding(10.dp),verticalAlignment=Alignment.CenterVertically){
+         if(preview!=null){PreviewImage(preview,false,vm.revision,Modifier.width(90.dp).aspectRatio(16f/9f));Spacer(Modifier.width(10.dp))}
+         Column(Modifier.weight(1f)){
+@@ -301,6 +388,10 @@
+    }
+   }},confirmButton={TextButton(onClick={selected=null}){Text("Chiudi")}})
+  }
++ if(showQueueReport)AlertDialog(onDismissRequest={showQueueReport=false},title={Text("Esito operazioni")},text={Column(Modifier.verticalScroll(rememberScrollState())){
++  vm.queueReport.forEach{Text(it)}
++  Text("Il riepilogo resta in memoria fino alla prossima operazione; non contiene password.",style=MaterialTheme.typography.bodySmall)
++ }},confirmButton={TextButton(onClick={showQueueReport=false}){Text("Chiudi")}})
+  if(settings)AlertDialog(onDismissRequest={settings=false},title={Text("Impostazioni Camocchio")},text={Column(Modifier.verticalScroll(rememberScrollState())){
+   OutlinedTextField(host,{host=it},label={Text("IP")},singleLine=true)
+   OutlinedTextField(port,{port=it},label={Text("Porta")},singleLine=true)
+@@ -310,12 +401,19 @@
+   OutlinedTextField(fps,{fps=it},label={Text("FPS MP4 (1–60, verificato: 20)")},singleLine=true)
+   Row(verticalAlignment=Alignment.CenterVertically){Checkbox(correction,{correction=it});Text("Correzione orario -1 ora (solo visualizzazione)")}
+   HorizontalDivider(Modifier.padding(vertical=10.dp));Text("Anteprime",fontWeight=FontWeight.Bold)
++  Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
++   Button(onClick={fastPreview=true;frameCount="20";loopSeconds="5"},modifier=Modifier.weight(1f)){Text("Rapido")}
++   OutlinedButton(onClick={fastPreview=false;frameCount="50";loopSeconds="10"},modifier=Modifier.weight(1f)){Text("Dettagliato")}
++  }
++  Text(if(fastPreview)"Rapido: immagini fino a 320 px e fotogrammi chiave vicini; possibili ripetizioni." else "Dettagliato: fino a 480 px, fotogrammi piu vicini ai tempi richiesti.",style=MaterialTheme.typography.bodySmall)
++  Row(verticalAlignment=Alignment.CenterVertically){Checkbox(galleryAnimation,{galleryAnimation=it});Text("Anima le schede visibili della Gallery")}
+   Row(verticalAlignment=Alignment.CenterVertically){Checkbox(autoPreview,{autoPreview=it});Text("Crea anteprima dopo il download")}
+   OutlinedTextField(frameCount,{frameCount=it},label={Text("Fotogrammi (3–60)")},singleLine=true)
+   OutlinedTextField(loopSeconds,{loopSeconds=it},label={Text("Durata di un giro (1–60 secondi)")},singleLine=true)
+   OutlinedTextField(fromSeconds,{fromSeconds=it},label={Text("Inizio intervallo nel video (secondi)")},singleLine=true)
+   OutlinedTextField(toSeconds,{toSeconds=it},label={Text("Fine intervallo nel video (secondi)")},singleLine=true)
+-  TextButton(onClick={frameCount="50";loopSeconds="10";fromSeconds="10";toSeconds="60"}){Text("Ripristina parametri anteprima")}
++  TextButton(onClick={fastPreview=true;frameCount="20";loopSeconds="5";fromSeconds="10";toSeconds="60"}){Text("Ripristina parametri anteprima")}
++  Text("Per velocizzare le anteprime della 0.4, scegli Rapido e rigenerale. Le anteprime esistenti non vengono modificate automaticamente.",style=MaterialTheme.typography.bodySmall)
+   Text("Le nuove impostazioni si applicano alle anteprime create o rigenerate, non a quelle gia salvate.",style=MaterialTheme.typography.bodySmall)
+   if(settingsError.isNotEmpty())Text(settingsError,color=MaterialTheme.colorScheme.error)
+  }},confirmButton={Button(onClick={
+@@ -323,7 +421,7 @@
+   if(host.isBlank()||(port.toIntOrNull()?:0) !in 1..65535||(did.toLongOrNull()?:0) !in 1L..0xffffffffL||pass.isBlank()||(fps.toIntOrNull()?:0) !in 1..60)settingsError="Controlla IP, porta, Device ID, password e FPS"
+   else if(frames==null||frames !in 3..60||loop==null||!loop.isFinite()||loop !in 1.0..60.0||from==null||!from.isFinite()||from<0||to==null||!to.isFinite()||to<=from||to>86400)settingsError="Anteprima: 3–60 frame, loop 1–60 s e intervallo crescente entro 24 ore"
+   else{
+-   prefs.edit().putString("host",host.trim()).putString("port",port).putString("deviceId",did).putString("username",user).putString("password",pass).putBoolean("timeCorrection",correction).putInt("mp4Fps",fps.toInt()).putInt("previewFrames",frames).putString("previewLoop",loopSeconds).putString("previewFrom",fromSeconds).putString("previewTo",toSeconds).putBoolean("autoPreview",autoPreview).apply()
++   prefs.edit().putString("host",host.trim()).putString("port",port).putString("deviceId",did).putString("username",user).putString("password",pass).putBoolean("timeCorrection",correction).putInt("mp4Fps",fps.toInt()).putInt("previewFrames",frames).putString("previewLoop",loopSeconds).putString("previewFrom",fromSeconds).putString("previewTo",toSeconds).putBoolean("autoPreview",autoPreview).putBoolean("previewFast",fastPreview).putBoolean("galleryAnimation",galleryAnimation).apply()
+    settings=false;settingsError="";if(!phone)vm.load(cfg(),day)
+   }
+  }){Text("Salva")}},dismissButton={TextButton(onClick={settings=false}){Text("Annulla")}})
+--- Camocchio_0.4/app/src/main/java/it/daniele/v380android/PreviewStore.kt
++++ Camocchio_0.5/app/src/main/java/it/daniele/v380android/PreviewStore.kt
+@@ -2,7 +2,9 @@
+ 
+ import android.content.Context
+ import android.graphics.Bitmap
++import android.os.Build
+ import android.media.MediaMetadataRetriever
++import android.media.MediaExtractor
+ import org.json.JSONObject
+ import java.io.File
+ import java.text.SimpleDateFormat
+@@ -11,11 +13,23 @@
+ import kotlin.math.roundToInt
+ 
+ /** Independent video, preview and source-record storage. No credentials in metadata. */
+-data class PreviewOptions(val frames:Int=50,val loopSeconds:Double=10.0,val start:Double=10.0,val end:Double=60.0)
++data class PreviewOptions(val frames:Int=20,val loopSeconds:Double=5.0,val start:Double=10.0,val end:Double=60.0,val fast:Boolean=true)
+ data class PreviewData(val frames:List<File>,val delayMs:Long)
+ data class SourceRecord(val segment:Segment,val host:String,val deviceId:Long)
+ data class GalleryEntry(val name:String,val video:File?,val preview:PreviewData?,val source:SourceRecord?)
+ object PreviewStore {
++ private fun syncTimestamps(mp4:File,times:LongArray,token:CameraDownload.Cancel):LongArray{
++  val extractor=MediaExtractor()
++  try{
++   extractor.setDataSource(mp4.absolutePath)
++   val track=(0 until extractor.trackCount).firstOrNull{extractor.getTrackFormat(it).getString("mime")?.startsWith("video/")==true}?:return times
++   extractor.selectTrack(track)
++   return LongArray(times.size){i ->token.run();extractor.seekTo(times[i],MediaExtractor.SEEK_TO_CLOSEST_SYNC);extractor.sampleTime.takeIf{it>=0}?:times[i]}
++  }catch(e:java.io.InterruptedIOException){throw e}
++  catch(e:Exception){return times}
++  finally{extractor.release()}
++ }
++
+  fun valid(name:String)=name.matches(Regex("V380_[0-9_-]+"))
+  fun stem(g:Segment)="V380_"+SimpleDateFormat("yyyy-MM-dd_HH-mm-ss",Locale.US).format(Date(g.start*1000))
+  fun videos(ctx:Context)=File(ctx.filesDir,"videos")
+@@ -35,21 +49,29 @@
+   require(valid(name));val j=JSONObject(File(records(ctx),"$name.json").readText())
+   SourceRecord(Segment(j.getLong("id"),j.getInt("type"),j.getLong("start"),j.getLong("end")),j.getString("host"),j.getLong("deviceId"))
+  }catch(e:Exception){null}
+- fun preview(ctx:Context,name:String):PreviewData?=try{
+-  require(valid(name));val dir=File(root(ctx),name);val j=JSONObject(File(dir,"preview.json").readText());val n=j.getInt("frames")
++ fun preview(ctx:Context,name:String):PreviewData? { return try{
++  require(valid(name));val dir=File(root(ctx),name)
++  if(!File(dir,"preview.json").exists()){
++   val cover=File(root(ctx),"$name.cover.jpg")
++   require(cover.isFile&&cover.length()>0)
++   return PreviewData(listOf(cover),1000)
++  }
++  val j=JSONObject(File(dir,"preview.json").readText());val n=j.getInt("frames")
+   require(n in 1..60);val frames=(0 until n).map{File(dir,String.format(Locale.US,"frame_%03d.jpg",it))}
+   require(frames.all{it.isFile&&it.length()>0});PreviewData(frames,j.getLong("delayMs").coerceIn(16,60000))
+  }catch(e:Exception){null}
++ }
+  fun gallery(ctx:Context):List<GalleryEntry>{
+   val names=mutableSetOf<String>()
+   videos(ctx).listFiles()?.filter{it.isFile&&it.extension in listOf("mp4","h265","h264")&&valid(it.nameWithoutExtension)}?.forEach{names+=it.nameWithoutExtension}
+   root(ctx).listFiles()?.filter{it.isDirectory&&valid(it.name)}?.forEach{names+=it.name}
++  root(ctx).listFiles()?.filter{it.isFile&&it.name.endsWith(".cover.jpg")&&valid(it.name.removeSuffix(".cover.jpg"))}?.forEach{names+=it.name.removeSuffix(".cover.jpg")}
+   return names.map{GalleryEntry(it,video(ctx,it),preview(ctx,it),source(ctx,it))}.filter{it.video!=null||it.preview!=null}.sortedByDescending{it.name}
+  }
+  fun deleteVideo(ctx:Context,name:String){
+   require(valid(name));for(ext in listOf("mp4","h265","h264")){val f=File(videos(ctx),"$name.$ext");check(!f.exists()||f.delete()){"Impossibile eliminare $ext"}}
+  }
+- fun deletePreview(ctx:Context,name:String){require(valid(name));val d=File(root(ctx),name);check(!d.exists()||d.deleteRecursively()){"Impossibile eliminare anteprima"}}
++ fun deletePreview(ctx:Context,name:String){require(valid(name));val d=File(root(ctx),name);check(!d.exists()||d.deleteRecursively()){"Impossibile eliminare anteprima"};val cover=File(root(ctx),"$name.cover.jpg");check(!cover.exists()||cover.delete()){"Impossibile eliminare copertina"}}
+  fun generate(ctx:Context,name:String,mp4:File,options:PreviewOptions,token:CameraDownload.Cancel,onProgress:(Int,Int)->Unit){
+   require(valid(name));require(mp4.isFile&&mp4.extension=="mp4"){"Serve un MP4 completo"}
+   val base=root(ctx);check(base.isDirectory||base.mkdirs()){"Cartella anteprime non disponibile"}
+@@ -61,15 +83,40 @@
+    token.run();retriever.setDataSource(mp4.absolutePath)
+    val duration=retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?:throw IllegalStateException("Durata MP4 non disponibile")
+    val plan=PreviewPlan.create(duration,options.frames,options.loopSeconds,options.start,options.end)
++   val width=retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()?:1920
++   val height=retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()?:1080
++   val edge=if(options.fast)320 else 480
++   val ratio=minOf(1.0,edge.toDouble()/max(1,max(width,height)))
++   val targetW=max(1,(width*ratio).roundToInt());val targetH=max(1,(height*ratio).roundToInt())
++   val syncTimes=if(options.fast)syncTimestamps(mp4,plan.timesUs,token) else plan.timesUs
++   var previousTime=Long.MIN_VALUE
++   var previousFrame:File?=null
+    plan.timesUs.forEachIndexed{i,time ->
+     token.run()
+-    val original=retriever.getFrameAtTime(time,MediaMetadataRetriever.OPTION_CLOSEST)?:throw IllegalStateException("Fotogramma ${i+1} non decodificabile dal telefono")
+-    var scaled:Bitmap?=null
+-    try{
+-     val ratio=minOf(1.0,480.0/max(original.width,original.height))
+-     scaled=if(ratio<1.0)Bitmap.createScaledBitmap(original,max(1,(original.width*ratio).roundToInt()),max(1,(original.height*ratio).roundToInt()),true) else original
+-     File(tmp,String.format(Locale.US,"frame_%03d.jpg",i)).outputStream().use{out ->check(scaled!!.compress(Bitmap.CompressFormat.JPEG,80,out)){"Salvataggio fotogramma non riuscito"}}
+-    }finally{if(scaled!=null&&scaled!==original)scaled!!.recycle();original.recycle()}
++    val frameFile=File(tmp,String.format(Locale.US,"frame_%03d.jpg",i))
++    // Rapid mode uses nearby sync frames. Avoid decoding the same sync frame repeatedly.
++    val requestMode=if(options.fast)MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
++    val syncTime=syncTimes[i]
++    if(previousFrame!=null&&syncTime==previousTime){
++     previousFrame!!.copyTo(frameFile,overwrite=true)
++    }else{
++     val original=if(Build.VERSION.SDK_INT>=27){
++      try{retriever.getScaledFrameAtTime(syncTime,requestMode,targetW,targetH)?:retriever.getFrameAtTime(syncTime,requestMode)}catch(e:RuntimeException){retriever.getFrameAtTime(syncTime,requestMode)}
++     }else retriever.getFrameAtTime(syncTime,requestMode)
++     requireNotNull(original){"Fotogramma ${i+1} non decodificabile dal telefono"}
++     var scaled:Bitmap?=null
++     try{
++      val factor=minOf(1.0,edge.toDouble()/max(original.width,original.height))
++      scaled=if(factor<1.0)Bitmap.createScaledBitmap(original,max(1,(original.width*factor).roundToInt()),max(1,(original.height*factor).roundToInt()),true) else original
++      frameFile.outputStream().use{out ->check(scaled!!.compress(Bitmap.CompressFormat.JPEG,if(options.fast)75 else 80,out)){"Salvataggio fotogramma non riuscito"}}
++     }finally{if(scaled!=null&&scaled!==original)scaled!!.recycle();original.recycle()}
++    }
++    previousTime=syncTime;previousFrame=frameFile
++    // Publish a single usable cover immediately only if there is no completed old preview.
++    if(i==0&&!File(dest,"preview.json").exists()){
++     val cover=File(base,"$name.cover.jpg");val part=File(base,"$name.cover.part")
++     try{frameFile.copyTo(part,overwrite=true);check(part.renameTo(cover)){"Copertina non salvabile"}}finally{part.delete()}
++    }
+     onProgress(i+1,plan.timesUs.size)
+    }
+    File(tmp,"preview.json").writeText(JSONObject().put("frames",plan.timesUs.size).put("delayMs",plan.delayMs).put("source",name).put("start",options.start).put("end",options.end).toString())
+@@ -78,6 +125,7 @@
+    if(dest.exists())check(dest.renameTo(backup)){"Anteprima precedente non spostabile"}
+    if(!tmp.renameTo(dest)){if(backup.exists())backup.renameTo(dest);throw IllegalStateException("Anteprima non salvata")}
+    backup.deleteRecursively()
++   File(base,"$name.cover.jpg").delete()
+   }finally{try{retriever.release()}finally{tmp.deleteRecursively()}}
+  }
+ }
+--- Camocchio_0.4/tests/BatchPlanTest.java
++++ Camocchio_0.5/tests/BatchPlanTest.java
+@@ -0,0 +1,20 @@
++package it.daniele.v380android;
++import java.util.Arrays;
++public final class BatchPlanTest {
++ private static void invalid(Runnable r){try{r.run();throw new AssertionError("Invalid batch accepted");}catch(IllegalArgumentException expected){}}
++ public static void main(String[]args){
++  String a="V380_2026-11-21_09-43-52",b="V380_2026-11-21_09-45-52";
++  if(!Arrays.equals(BatchPlan.unique(new String[]{a,b,a},20),new String[]{a,b}))throw new AssertionError("Order or dedup");
++  if(BatchPlan.unique(new String[0],20).length!=0)throw new AssertionError();
++  String[]twenty=new String[20];for(int i=0;i<20;i++)twenty[i]="V380_2026-11-21_09-43-"+i;
++  if(BatchPlan.unique(twenty,20).length!=20)throw new AssertionError();
++  String[]over=Arrays.copyOf(twenty,21);over[20]="V380_2026-11-21_10-00-00";
++  invalid(()->BatchPlan.unique(over,20));
++  invalid(()->BatchPlan.unique(new String[]{"../escape"},20));
++  invalid(()->BatchPlan.unique(new String[]{null},20));
++  invalid(()->BatchPlan.unique(null,20));
++  invalid(()->BatchPlan.unique(new String[]{a},0));
++  invalid(()->BatchPlan.unique(new String[]{a},101));
++  System.out.println("PASS: batch stable order, deduplication, 20-item limit, empty input, unsafe/null name rejection");
++ }
++}
+--- Camocchio_0.4/tests/run_core_tests.sh
++++ Camocchio_0.5/tests/run_core_tests.sh
+@@ -5,7 +5,9 @@
+ FIXTURE="$1"
+ TMP=$(mktemp -d)
+ trap 'rm -rf "$TMP"' EXIT
+-javac -d "$TMP" app/src/main/java/it/daniele/v380android/AnnexBMp4.java app/src/main/java/it/daniele/v380android/CameraDownload.java app/src/main/java/it/daniele/v380android/PreviewPlan.java tests/PreviewPlanTest.java tests/CoreTest.java
++javac -d "$TMP" app/src/main/java/it/daniele/v380android/AnnexBMp4.java app/src/main/java/it/daniele/v380android/CameraDownload.java app/src/main/java/it/daniele/v380android/PreviewPlan.java app/src/main/java/it/daniele/v380android/BatchPlan.java tests/BatchPlanTest.java tests/PreviewPlanTest.java tests/CoreTest.java
+ java -cp "$TMP" it.daniele.v380android.CoreTest "$FIXTURE"
+ 
+ java -cp "$TMP" it.daniele.v380android.PreviewPlanTest
++
++java -cp "$TMP" it.daniele.v380android.BatchPlanTest

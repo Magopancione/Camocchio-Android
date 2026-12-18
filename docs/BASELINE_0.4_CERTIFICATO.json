@@ -1,0 +1,12 @@
+{
+  "release": "Camocchio Android 0.4",
+  "status": "Confermata funzionante dall utente; congelata senza modifiche",
+  "archive_sha256": "2c088a84636bf10a55eed13ec2243a2ca16ff3d4a10d7e91abbbbda30f3bf8fd",
+  "files_verified": 30,
+  "apk_included": false,
+  "notes": [
+    "Conservare anche APK e debug keystore usati sul Mac per una riproduzione/installazione con la stessa firma.",
+    "Lo ZIP e identico byte per byte all allegato fornito dall utente.",
+    "Congelamento documentale, non blocco crittografico o modifica dei permessi sul dispositivo."
+  ]
+}

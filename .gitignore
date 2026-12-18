@@ -1,0 +1,21 @@
+.DS_Store
+# Compilazione Android
+build/
+app/build/
+.gradle/
+.kotlin/
+.idea/
+*.iml
+captures/
+# Percorsi locali e firme
+local.properties
+*.jks
+*.keystore
+# Pacchetti compilati e media
+*.apk
+*.aab
+*.mp4
+*.h264
+*.h265
+*.pcm
+*.pcap

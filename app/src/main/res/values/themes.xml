@@ -1,0 +1,1 @@
+<resources><style name="Theme.V380Android" parent="android:style/Theme.Material.Light.NoActionBar"><item name="android:fontFamily">sans</item><item name="android:windowLightStatusBar">false</item><item name="android:statusBarColor">#1B0A2E</item><item name="android:navigationBarColor">#1B0A2E</item></style></resources>
